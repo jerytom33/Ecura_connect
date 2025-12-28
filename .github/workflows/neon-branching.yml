@@ -1,0 +1,126 @@
+name: Neon Database Branching for Pull Requests
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+  pull_request_review:
+    types: [submitted]
+
+env:
+  NEON_API_KEY: ${{ secrets.NEON_API_KEY }}
+  NEON_PROJECT_ID: ${{ secrets.NEON_PROJECT_ID }}
+
+jobs:
+  create-neon-branch:
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request'
+    outputs:
+      branch-id: ${{ steps.create-branch.outputs.branch-id }}
+      db-url: ${{ steps.create-branch.outputs.db-url }}
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install Neon CLI
+        run: |
+          npm install -g @neondatabase/cli
+
+      - name: Create Neon Branch
+        id: create-branch
+        run: |
+          # Create branch from main
+          BRANCH_NAME="pr-${{ github.event.pull_request.number }}"
+          
+          # Create branch using Neon CLI
+          BRANCH_OUTPUT=$(neon branches create \
+            --project-id $NEON_PROJECT_ID \
+            --name $BRANCH_NAME \
+            --parent main \
+            --output json)
+          
+          BRANCH_ID=$(echo $BRANCH_OUTPUT | jq -r '.id')
+          
+          # Get connection string for the new branch
+          CONNECTION_OUTPUT=$(neon connection-string \
+            --project-id $NEON_PROJECT_ID \
+            --branch-id $BRANCH_ID \
+            --pooled)
+          
+          echo "branch-id=$BRANCH_ID" >> $GITHUB_OUTPUT
+          echo "db-url=$CONNECTION_OUTPUT" >> $GITHUB_OUTPUT
+          
+          echo "✅ Created Neon branch: $BRANCH_NAME (ID: $BRANCH_ID)"
+
+  test-with-branch:
+    needs: create-neon-branch
+    runs-on: ubuntu-latest
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '18'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: |
+          npm install
+          cd backend && npm install
+
+      - name: Run migrations on branch
+        env:
+          DATABASE_URL: ${{ needs.create-neon-branch.outputs.db-url }}
+          DIRECT_URL: ${{ needs.create-neon-branch.outputs.db-url }}
+        run: |
+          cd backend
+          npm run db:push
+          echo "✅ Schema pushed to Neon branch"
+
+      - name: Run E2E tests
+        env:
+          DATABASE_URL: ${{ needs.create-neon-branch.outputs.db-url }}
+          DIRECT_URL: ${{ needs.create-neon-branch.outputs.db-url }}
+        run: |
+          cd backend
+          npm run test:e2e
+          echo "✅ E2E tests completed"
+
+      - name: Comment on PR
+        uses: actions/github-script@v7
+        with:
+          script: |
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: `✅ **Neon Branch Created & Tests Passed**\n\nBranch ID: \`${{ needs.create-neon-branch.outputs.branch-id }}\`\nAll E2E tests passed against the isolated database branch!`
+            })
+
+  cleanup-neon-branch:
+    runs-on: ubuntu-latest
+    if: github.event.pull_request.merged == true || github.event.action == 'closed'
+    
+    steps:
+      - name: Install Neon CLI
+        run: npm install -g @neondatabase/cli
+
+      - name: Delete Neon Branch
+        run: |
+          BRANCH_NAME="pr-${{ github.event.pull_request.number }}"
+          
+          # List branches and find our PR branch
+          BRANCH_ID=$(neon branches list \
+            --project-id $NEON_PROJECT_ID \
+            --output json | jq -r '.[] | select(.name == "'$BRANCH_NAME'") | .id')
+          
+          if [ -n "$BRANCH_ID" ]; then
+            neon branches delete $BRANCH_ID \
+              --project-id $NEON_PROJECT_ID
+            echo "✅ Deleted Neon branch: $BRANCH_NAME"
+          else
+            echo "⚠️ Branch not found: $BRANCH_NAME"
+          fi
